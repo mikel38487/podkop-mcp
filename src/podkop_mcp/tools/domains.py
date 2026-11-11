@@ -29,13 +29,19 @@ from ..domains_core import (
 from ..errors import ConfigError
 from ..router import PlanBuilder, Router
 from ..services import Services
-from .common import guard, preview_or_apply, router_for
+from .common import config_snapshot, guard, preview_or_apply, router_for
 
 log = logging.getLogger(__name__)
 
-# FakeIP у sing-box по умолчанию — 198.18.0.0/15 (RFC 2544) и fc00::/18.
+# FakeIP у sing-box/Forkop: IPv4 — 198.18.0.0/15 (RFC 2544), IPv6 — fc00::/18
+# в Forkop 2.0.x и 2001:2::/112 в master после 2.0.0: Chromium считает
+# fc00::/7 локальной сетью и не пускает страницу на такой адрес.
+FAKEIP_V4_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 FAKEIP_V4_PREFIXES = ("198.18.", "198.19.")
-FAKEIP_V6_NETWORK = ipaddress.ip_network("fc00::/18")
+FAKEIP_V6_NETWORKS = (
+    ipaddress.ip_network("fc00::/18"),
+    ipaddress.ip_network("2001:2::/112"),
+)
 LOCAL_RESOLVER = "127.0.0.1"
 ADDRESS_LINE_RE = re.compile(r"^\s*Address(?:es)?\s*:\s*(?P<value>.+?)\s*$", re.IGNORECASE)
 
@@ -105,8 +111,8 @@ def _is_fakeip(address: str) -> bool:
     except ValueError:
         return False
     if isinstance(parsed, ipaddress.IPv4Address):
-        return str(parsed).startswith(FAKEIP_V4_PREFIXES)
-    return parsed in FAKEIP_V6_NETWORK
+        return parsed in FAKEIP_V4_NETWORK
+    return any(parsed in network for network in FAKEIP_V6_NETWORKS)
 
 
 def _is_ip(value: str) -> bool:
@@ -198,7 +204,7 @@ def _probe_blocked(domain: str, addresses: list[str]) -> str | None:
         except ValueError:
             return False
         # FakeIP — это не реальный адрес, а маркер маршрутизации через прокси.
-        if ip in ipaddress.ip_network("198.18.0.0/15") or ip in ipaddress.ip_network("fc00::/18"):
+        if ip in FAKEIP_V4_NETWORK or any(ip in network for network in FAKEIP_V6_NETWORKS):
             return False
         return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
 
@@ -280,6 +286,7 @@ def register(mcp: MCPServer, services: Services) -> None:
         """
 
         router = router_for(services, target)
+        config = router.config()
         data = router.read_domains(section)
         return {
             **_section_base(router, section, data),
@@ -288,6 +295,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             "invalid": data["invalid"],
             "summary": summarize_entries(data["entries"]),
             "raw": data["raw"],
+            **config_snapshot(config),
         }
 
     @mcp.tool()
@@ -469,6 +477,7 @@ def register(mcp: MCPServer, services: Services) -> None:
         """
 
         router = router_for(services, target)
+        config = router.config()
         normalized = _normalize_query(domain)
         matches, possible_lists = _coverage_details(router, normalized)
         return {
@@ -477,6 +486,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             "matched": bool(matches),
             "matches": matches,
             "possible_lists": possible_lists,
+            **config_snapshot(config),
         }
 
     @mcp.tool()
@@ -496,6 +506,7 @@ def register(mcp: MCPServer, services: Services) -> None:
         """
 
         router = router_for(services, target)
+        config = router.config()
         limit = max(1, min(int(limit), 100))
         summary = Clash(router).connections_summary(limit=500)
         connections = summary.get("connections") or []
@@ -534,6 +545,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             "scanned": len(connections),
             "count": len(ranked),
             "hosts": ranked,
+            **config_snapshot(config),
         }
 
     @mcp.tool()
@@ -546,8 +558,9 @@ def register(mcp: MCPServer, services: Services) -> None:
         """Check one domain: DNS resolution, FakeIP, section coverage, HTTPS probe.
 
         Resolves the domain through the router DNS (127.0.0.1) without touching
-        the configuration. fakeip=true means the domain maps to 198.18.x.x or
-        fc00::/18 (sing-box FakeIP ranges) and therefore goes through the proxy.
+        the configuration. fakeip=true means the domain maps to a sing-box
+        FakeIP range (198.18.0.0/15, fc00::/18 or 2001:2::/112) and therefore
+        goes through the proxy.
         probe_http runs a curl HEAD request on the router; curl failures are
         reported in http_error instead of raising.
         """

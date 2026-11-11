@@ -26,7 +26,7 @@ from podkop_mcp.config import Settings, TargetConfig
 from podkop_mcp.domains_core import entry_key, merge_entries, parse_entries, render_value
 from podkop_mcp.errors import BackendError, ConfigError, RemoteCommandError, SafetyError
 from podkop_mcp.redaction import redact_config, redact_text
-from podkop_mcp.router import ChangePlan, PlanBuilder, _safe_reason
+from podkop_mcp.router import ChangePlan, PlanBuilder, _safe_change, _safe_reason
 from podkop_mcp.uci import UciConfig, parse_path, parse_ubus_uci
 
 # Ответ на ``ubus call uci get`` — основной способ чтения конфига.
@@ -468,7 +468,7 @@ class FakeRouter:
             "package": plan.package,
             "reason": plan.reason,
             "backup_id": "20260101T000000Z-fake.uci",
-            "changes": [change.to_dict() for change in plan.changes],
+            "changes": [_safe_change(change, strict_mask=plan.strict_mask) for change in plan.changes],
             "service": {"action": "reload", "running": 1},
             "health": dict(self.health),
             "warnings": list(plan.warnings),

@@ -76,6 +76,13 @@ tool call (apply=true)
     └── on failure: restore backup, commit, reload, report error
 ```
 
+`podkop_section_reorder` is the exception to the PlanBuilder path: UCI has no
+reorder operation, so the server reads `/etc/config/<pkg>`, moves the target
+`config section` block (with its child blocks) and writes the file back
+atomically. It keeps a backup, refuses non-empty `uci changes`, copies
+mode/owner with `cp -p`, verifies the sha256 of the original and new text, and
+rolls the previous text back if reload or verification fails.
+
 No user value is concatenated into a shell line. The only interpolated strings
 are validated UCI paths and the backend package name.
 

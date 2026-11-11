@@ -90,6 +90,51 @@ def test_live_read_only_tool(name: str, kwargs: dict[str, Any]) -> None:
     _call(name, **kwargs)
 
 
+def test_live_section_clone_dry_run_is_secret_free() -> None:
+    """Dry-run клона: структура есть, но url/header возвращаются только маской."""
+
+    info = _call("podkop_sections_list")
+    sections = [item["name"] for item in info.get("sections", [])]
+    if not sections:
+        pytest.skip("на роутере нет секций для клонирования")
+    name = "__live_probe_clone__"
+    if name in sections:
+        pytest.skip(f"секция {name} уже существует")
+    before = _call("podkop_config_get")
+    result = _call("podkop_section_clone", from_section=sections[0], name=name)
+    assert result["applied"] is False and result["dry_run"] is True
+    assert "copied" in result
+    encoded = json.dumps(result, ensure_ascii=False)
+    assert "https://" not in encoded or "***" in encoded
+    assert _call("podkop_config_get") == before
+
+
+def test_live_subscription_copy_dry_run_is_secret_free() -> None:
+    """copy_from на живом конфиге: имя источника и имена секретов, без значений."""
+
+    config = _call("podkop_connections_config")
+    subscriptions = [
+        (section["name"], subscription)
+        for section in config.get("sections", [])
+        for subscription in section.get("subscriptions", [])
+        if not subscription.get("inline")
+    ]
+    if not subscriptions:
+        pytest.skip("на роутере нет child-подписок для копирования")
+    section, subscription = subscriptions[0]
+    before = _call("podkop_config_get")
+    result = _call(
+        "podkop_subscription_add", section=section, copy_from=subscription["name"]
+    )
+    assert result["applied"] is False and result["dry_run"] is True
+    assert result["copied_from"]
+    assert set(result["secrets_copied"]) <= {"url", "header"}
+    preview = "\n".join(result["preview"])
+    assert "*" in preview
+    assert "https://" not in preview
+    assert _call("podkop_config_get") == before
+
+
 @pytest.mark.parametrize(
     "name,kwargs",
     [

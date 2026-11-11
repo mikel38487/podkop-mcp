@@ -17,6 +17,42 @@
 }
 ```
 
+## Актуальность снимка конфига
+
+Чтения отвечают из разобранного снимка UCI, но каждый вызов инструмента
+проверяет снимок по роутеру, прежде чем использовать его повторно. Сервер
+сравнивает дешёвый отпечаток `/etc/config/<package>`: `md5sum`, затем POSIX
+`cksum` и только в крайнем случае размер файла плюс mtime из `ls -l` (`stat`
+есть не на всех образах OpenWrt). Поэтому правка, сделанная в обход
+MCP-сервера (`uci` по SSH, LuCI, другой процесс), видна уже следующим вызовом:
+перезапуск и вызов `podkop_doctor` не нужны. При промахе кэша отпечаток и
+данные UCI забираются одним SSH-вызовом.
+
+Внутри одного вызова инструмента отпечаток переиспользуется
+`PODKOP_MCP_CONFIG_FINGERPRINT_TTL` секунд (по умолчанию `1`), потому что
+`config()` дергают несколько хелперов; `0` — проверять при каждом вызове
+`config()`. Новый вызов инструмента проверяет отпечаток заново, поэтому это
+окно никогда не скрывает внешнюю правку между двумя чтениями.
+
+Инструменты чтения состояния конфига (`podkop_config_get`,
+`podkop_sections_list`, `podkop_section_get`, `podkop_domains_list`,
+`podkop_domains_find`, `podkop_domains_suggest`, `podkop_connections_config`)
+возвращают:
+
+- `config_revision` — отпечаток, с которого снят ответ (`null`, если отпечаток
+  прочитать не удалось);
+- `stale` — `true`, когда снимок не удалось подтвердить по файлу роутера:
+  отдан кэшированный снимок после сорванного свежего чтения или отпечатка нет
+  вовсе. `warning` в этом случае называет файл и ошибку;
+- `warning` — причина, если она есть.
+
+Снимок без отпечатка не кэшируется, поэтому следующее чтение снова идёт на
+роутер; уже заполненный кэш сохраняется, пока отпечаток не читается, и
+отдаётся с `stale`, чтобы временный сбой SSH не превращал чтения в ошибки. При
+самом первом чтении снимка ещё нет, поэтому сбой SSH/`ubus` возвращается
+ошибкой. `apply=true` и восстановление бэкапа по-прежнему сразу сбрасывают
+кэш.
+
 ## Система и диагностика
 
 ### `podkop_doctor(target=None)`
@@ -78,7 +114,12 @@ component actions, …) запрещены — для них есть отдел
 
 Полный UCI-конфиг как JSON. Анонимные секции показываются как
 `@subscription_url[0]` (как в `uci show`), исходные имена `cfg...` — в
-`aliases`. Секреты маскируются, если не `reveal_secrets=true`.
+`aliases`. Секреты маскируются, если не `reveal_secrets=true`. Ответ содержит
+`config_revision`, `stale` и, когда есть причина, `warning` (см. «Актуальность
+снимка конфига»). У каждой top-level `section` есть `order` — позиция среди
+top-level блоков `config section` (1-based), то есть порядок правил; его видно
+из одного ответа (`order_source: "config_file"`,
+`evaluation: "first matching section wins"`).
 
 ### `podkop_config_export(target=None, mode="masked", reveal_secrets=False)`
 
@@ -115,13 +156,31 @@ dry-run.
 
 ### `podkop_sections_list(target=None, include_children=False, reveal_secrets=False)`
 
-Обзор: имя, label, action, enabled, число доменов/сводка, community lists,
-число дочерних элементов. `include_children=true` возвращает подписки,
-URLTest, ссылки и туннели (URL маскируются).
+Обзор: имя, order, label, action, enabled, число доменов/сводка, community
+lists, число дочерних элементов. `order` — позиция top-level секции среди
+блоков `config section` (1-based), то есть порядок правил; `order_source: "config_file"` и
+`evaluation: "first matching section wins"` объясняют, как это читает
+sing-box. Содержит `config_revision` и `stale`. `include_children=true`
+возвращает подписки, URLTest, ссылки и туннели (URL маскируются).
 
 ### `podkop_section_get(section, target=None, reveal_secrets=False, include_children=True)`
 
-Все опции и дочерние элементы секции + нормализованные домены.
+Все опции и дочерние элементы секции + нормализованные домены. `order` есть у
+top-level секций и равен `null` у дочерних элементов. Содержит
+`config_revision` и `stale`.
+
+### `podkop_section_clone(from_section, name, copy_domains=True, copy_children=True, options=None, target=None, apply=False)`
+
+Клонирует секцию в `name` (имя свободно и состоит из `[A-Za-z0-9_]`: дефис
+ломает разбор UCI). Копируются опции секции, домены в формате бэкенда
+(`destinations` на Forkop 2.x, `domain` на Forkop 1.x, `user_domains` на
+Podkop; `copy_domains=false` — без них) и `community_lists`.
+При `copy_children=true` копируются дочерние `subscription_url` (URL, список
+`header` и опции обновления/агента) и `urltest`. Имена групп URLTest делаются
+уникальными (`<старое>-<новая секция>`, затем `<старое>-2`, …) и перечисляются
+в `urltest_renamed`. URL подписок и заголовки копируются на роутере и не
+возвращаются: в ответе только счётчики `copied`. Новая секция добавляется в
+конец файла, порядок существующих секций не меняется. По умолчанию dry-run.
 
 ### `podkop_section_create(name, action="connection", options=None, target=None, apply=False)`
 
@@ -129,7 +188,9 @@ URLTest, ссылки и туннели (URL маскируются).
 принимает `action="connection"` или `"dns"`; старые `zapret2`/`byedpi`
 запрещены. Для `action="zapret2"` на Forkop 1.x передайте `nfqws2_opt`, иначе
 ядро отклонит конфиг. Секции connection нужен источник подключения —
-инструмент предупреждает об этом.
+инструмент предупреждает об этом. Новая секция дописывается в конец
+`/etc/config/<pkg>`; чтобы поставить её перед более ранней секцией (например
+`main`), используйте `podkop_section_reorder`.
 
 ### `podkop_tunnel_create(section, name, kind, label=None, options=None, target=None, apply=False)`
 
@@ -158,6 +219,32 @@ URLTest, ссылки и туннели (URL маскируются).
 
 Включить/выключить секцию, не удаляя её.
 
+### `podkop_section_reorder(name, position=None, before=None, after=None, target=None, apply=False)`
+
+Переставляет top-level секцию в `/etc/config/<pkg>`. Порядок правил равен
+порядку блоков `config section`, а sing-box проверяет их сверху вниз по
+принципу **первое совпадение выигрывает**: секция после `main` может никогда
+не сработать, если `main` перехватывает те же домены.
+
+Укажите ровно один селектор: `position` (итоговая позиция среди top-level
+секций, 1-based), `before` или `after` (имя другой top-level секции). Оба или ни одного — `ConfigError`,
+как и неизвестное имя, позиция вне диапазона и перестановка относительно самой
+себя. Dry-run (по умолчанию) возвращает `old_order`, `new_order`, `changed` и
+`uci_export_order` (порядок, перечитанный из переписанного текста) и ничего не
+пишет; `changed=false` — порядок уже совпадает, и запись не выполняется даже
+при `apply=true`.
+
+`apply=true` создаёт бэкап (`/etc/podkop-mcp/backups`), отказывается работать
+при непустом `uci changes <pkg>`, атомарно переписывает файл (`mktemp` рядом с
+целевым, права и владелец копируются с оригинала, затем `mv`), перезагружает
+сервис и восстанавливает бэкап, если reload или проверка не удались. Меняется
+только порядок: каждый блок `config` остаётся байт в байт прежним, а дочерние
+блоки (`subscription_url`, `urltest`, `link`, …) переезжают вместе с родителем,
+а блоки остальных секций остаются на местах. Анонимные отображаемые имена вида
+`@subscription_url[0]` вычисляются по новому порядку файла, поэтому сохранённый
+ранее идентификатор может указывать на другой блок; внутренние имена `cfg...`
+не меняются.
+
 ## Домены
 
 ### `podkop_domains_list(section="main", target=None)`
@@ -165,7 +252,7 @@ URLTest, ссылки и туннели (URL маскируются).
 Нормализованные записи, сырое значение, тип хранения (`option_text`,
 `option_multiline`, `list`), невалидные строки и сводка по видам. Поле берётся
 из фактической секции (`destinations` приоритетнее legacy `domain`), а не из
-закешированной схемы.
+закешированной схемы. Содержит `config_revision` и `stale`.
 
 ### `podkop_domains_add(section, domains, target=None, apply=False, verify=True)`
 
@@ -188,13 +275,15 @@ URLTest, ссылки и туннели (URL маскируются).
 
 Где покрыт домен: совпавшие записи секций и вид (`domain`, зона, `full:`,
 `keyword:`, `regex:`, IP/CIDR). Выбранные community lists возвращаются как
-`possible_lists`, потому что их содержимое серверу неизвестно.
+`possible_lists`, потому что их содержимое серверу неизвестно. Содержит
+`config_revision` и `stale`.
 
 ### `podkop_domains_suggest(target=None, limit=20, only_direct=True)`
 
 Подсказывает хосты из живых соединений Clash, не покрытые ни одной секцией.
 При `only_direct=true` учитываются только соединения, чья цепочка содержит
-`direct`. Эвристика: проверяйте перед добавлением.
+`direct`. Эвристика: проверяйте перед добавлением. Содержит `config_revision`
+и `stale`.
 
 ### `podkop_domain_check(domain, target=None, probe_http=True)`
 
@@ -220,13 +309,23 @@ loopback и link-local адресов запрещена (SSRF-защита).
 ### `podkop_connections_config(target=None, section=None, reveal_secrets=False)`
 
 Подписки, URLTest-группы, ссылки и туннели по секциям. URL и proxy-строки
-маскируются, если не `reveal_secrets=true`.
+маскируются, если не `reveal_secrets=true`. Содержит `config_revision` и
+`stale`.
 
-### `podkop_subscription_add(section, url, options=None, target=None, apply=False)`
+### `podkop_subscription_add(section, url=None, copy_from=None, options=None, target=None, apply=False)`
 
-Forkop: создаёт дочернюю `subscription_url` (`<section>_sub_N`) с дефолтами
-обновления; Podkop: пишет inline-опции `subscription_url`. URL — `http(s)://…`
-или абсолютный путь.
+Нужно ровно одно из `url` / `copy_from`; оба или ни одного — ошибка. `url` —
+`http(s)://…` или абсолютный путь. Forkop создаёт дочернюю `subscription_url`
+(`<section>_sub_N`), Podkop пишет inline-опции `subscription_url`.
+
+`copy_from` копирует существующую подписку на роутере. Порядок разрешения: имя
+child-секции (`tiktok_sub_1`), `@subscription_url[N]` (нумерация с 0, как в
+`uci show`), индекс среди подписок целевой секции (с 1), `tag`, имя секции
+(её единственная подписка; если их несколько — ошибка). URL и список `header`
+копируются дословно и по порядку и никогда не возвращаются: в ответе
+`copied_from` и `secrets_copied` (`["url", "header"]`), а diff и preview
+показывают `url '***'` и `list header '***'`. Опции обновления/агента
+копируются по умолчанию и переопределяются через `options`.
 
 ### `podkop_subscription_delete(identifier, section=None, target=None, apply=False)`
 

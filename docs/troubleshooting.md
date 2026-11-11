@@ -87,6 +87,55 @@ If `fakeip=false` but coverage is true, the generated sing-box config may not
 contain the rule yet: reload was rejected or the domain is in a disabled
 section. Check `podkop_sections_list` (`enabled`) and logs.
 
+## Reads show an old snapshot
+
+Symptom: a section or a domain added with `uci` (or in LuCI, or by another
+process) is missing from `podkop_sections_list`, `podkop_section_get` or
+`podkop_domains_list`, while `podkop_health` and live connections are correct.
+The parsed UCI config used to stay cached until the MCP process restarted, and
+the 30-second profile revalidation did not help: it compares
+`<pkg>.settings.config_version`, which is the backend/schema version and does
+not change when the config file is edited.
+
+The config cache is now validated on every tool call with a fingerprint of
+`/etc/config/<package>` (`md5sum`, then `cksum`, and only as a last resort size
+plus mtime). Each response carries `config_revision` and `stale`; the next call
+after an out-of-band edit shows the edit. If a read returns `stale: true`, the
+fingerprint or the re-read failed and `warning` names the file and the error:
+
+```sh
+md5sum /etc/config/forkop
+ubus call uci get '{"config":"forkop"}' | head -c 200
+```
+
+`podkop_doctor` still forces a profile rescan and a fresh config read if you
+want to confirm the router state. `PODKOP_MCP_CONFIG_FINGERPRINT_TTL` (default
+`1` second) controls how long a fingerprint is reused inside one tool call;
+`0` checks it on every `config()` call. Writes performed by the MCP server still invalidate the cache
+immediately, and `apply=true` is not needed for reads.
+
+## A new section never matches (rule order)
+
+sing-box evaluates rules from top to bottom and **the first match wins**. The
+rule order is the order of the top-level `config section` blocks in
+`/etc/config/forkop` (or `/etc/config/podkop`), and `podkop_section_create` only
+appends: a new `tiktok` section lands after `main`, which already carries
+`ru_blocked_all`/`ai`, so it never matches.
+
+Check the order with `podkop_sections_list` — every section has `order` and the
+response says `order_source: "config_file"` — then move the section before the
+one that catches the domains:
+
+```text
+podkop_section_reorder(name="tiktok", before="main")
+podkop_section_reorder(name="tiktok", before="main", apply=true)
+```
+
+Dry-run first; `changed=false` means the file order already matches. Do not
+hand-edit `/etc/config/<pkg>` over SSH while the MCP server may write: the
+rewrite refuses to run with uncommitted `uci changes`, keeps a backup and
+verifies that only block order changed.
+
 ## `podkop_status` works, but Clash/monitoring tools fail
 
 Forkop 1.x uses the action CLI (`forkop clash_api get_connections`), Forkop 2.x

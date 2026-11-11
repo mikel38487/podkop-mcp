@@ -20,7 +20,9 @@ change — with dry-run, backups and redaction built in.
 > Status: alpha. Live read-only tested against Forkop 1.0.5 and Forkop 2.0.0
 > (OpenWrt 25.12.6). Write/apply paths were verified in disposable OpenWrt
 > Docker containers with real Forkop 2.0.0 and Podkop 0.7.24. Backend schema is
-> revalidated every `PODKOP_MCP_PROFILE_TTL` seconds (default 30).
+> revalidated every `PODKOP_MCP_PROFILE_TTL` seconds (default 30); the UCI
+> config cache is fingerprint-validated on every tool call, so edits made outside
+> the MCP server are visible without a restart.
 
 ## Why
 
@@ -179,7 +181,7 @@ validated; no `base64` applet is required on the router.
 |---|---|
 | System | `podkop_doctor`, `podkop_status`, `podkop_system_info`, `podkop_health`, `podkop_logs`, `podkop_cli`, `podkop_core_features`, `podkop_import_check`, `podkop_installer_status`, `podkop_installer_log` |
 | Config | `podkop_config_get`, `podkop_config_export`, `podkop_option_get/set/delete`, `podkop_backup_create/list/restore` |
-| Sections | `podkop_sections_list`, `podkop_section_get/create/update/delete/enable`, `podkop_tunnel_create`, `podkop_child_create` |
+| Sections | `podkop_sections_list`, `podkop_section_get/create/clone/update/delete/enable/reorder`, `podkop_tunnel_create`, `podkop_child_create` |
 | Domains | `podkop_domains_list/add/remove/replace/find/suggest`, `podkop_domain_check` |
 | Lists | `podkop_community_lists_get/update` |
 | Connections | `podkop_connections_config`, `podkop_subscription_add/delete/update`, `podkop_proxies_list`, `podkop_proxy_select/test` |
@@ -212,6 +214,7 @@ Full reference: [docs/tools.md](https://github.com/mikel38487/podkop-mcp/blob/ma
 | `PODKOP_MCP_MAX_OUTPUT_BYTES` | `200000` | Cap on captured command output, bytes |
 | `PODKOP_MCP_LOG_LEVEL` | `INFO` | Server log level on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `PODKOP_MCP_PROFILE_TTL` | `30` | Seconds before the backend profile is revalidated against the router |
+| `PODKOP_MCP_CONFIG_FINGERPRINT_TTL` | `1` | Seconds a config-file fingerprint (`md5sum`) is reused before reads revalidate the cache; `0` checks on every read |
 | `PODKOP_MCP_TARGETS` | — | JSON with multiple routers |
 | `PODKOP_MCP_CONFIG` | — | Path to a JSON file with multiple routers; takes precedence over `PODKOP_MCP_TARGETS` and the single-router variables |
 | `PODKOP_MCP_TARGET_NAME` | `router` | Name of the single router defined by `PODKOP_MCP_SSH_HOST` / `PODKOP_MCP_SSH_CONFIG_HOST`; ignored when a JSON target list is used |

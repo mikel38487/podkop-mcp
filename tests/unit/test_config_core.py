@@ -281,3 +281,17 @@ def test_public_dict_has_no_secrets() -> None:
     assert "passphrase-secret" not in serialized
     assert "ZGlyZWN0LXNlY3JldA==" not in serialized
     assert settings.public_dict()["targets"]["r"]["has_inline_key"] is True
+
+
+def test_config_fingerprint_ttl_env() -> None:
+    """Окно отпечатка конфига: дефолт 1 с, 0 разрешён, верхняя граница 60 с."""
+
+    base = {"PODKOP_MCP_SSH_HOST": "192.0.2.1"}
+
+    assert load_settings(base).config_fingerprint_ttl == 1.0
+    assert load_settings({**base, "PODKOP_MCP_CONFIG_FINGERPRINT_TTL": "0"}).config_fingerprint_ttl == 0.0
+    assert load_settings({**base, "PODKOP_MCP_CONFIG_FINGERPRINT_TTL": "5.5"}).config_fingerprint_ttl == 5.5
+    assert load_settings({**base, "PODKOP_MCP_CONFIG_FINGERPRINT_TTL": "999"}).config_fingerprint_ttl == 60.0
+    assert load_settings({**base, "PODKOP_MCP_CONFIG_FINGERPRINT_TTL": "-3"}).config_fingerprint_ttl == 0.0
+
+    assert load_settings(base).public_dict()["config_fingerprint_ttl"] == 1.0

@@ -121,6 +121,9 @@ class Settings:
     max_output_bytes: int = 200_000
     log_level: str = "INFO"
     profile_ttl: float = 30.0
+    # Окно, в течение которого отпечаток файла конфига не снимается повторно:
+    # один вызов инструмента дергает config() несколько раз.
+    config_fingerprint_ttl: float = 1.0
 
     def resolve(self, name: str | None = None) -> TargetConfig:
         if not self.targets:
@@ -143,6 +146,7 @@ class Settings:
             "backup_keep": self.backup_keep,
             "max_output_bytes": self.max_output_bytes,
             "profile_ttl": self.profile_ttl,
+            "config_fingerprint_ttl": self.config_fingerprint_ttl,
         }
 
 
@@ -226,6 +230,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         max_output_bytes=_as_int(env.get("PODKOP_MCP_MAX_OUTPUT_BYTES"), 200_000),
         log_level=env.get("PODKOP_MCP_LOG_LEVEL", "INFO").upper(),
         profile_ttl=max(5.0, min(_as_float(env.get("PODKOP_MCP_PROFILE_TTL"), 30.0), 3600.0)),
+        config_fingerprint_ttl=max(
+            0.0, min(_as_float(env.get("PODKOP_MCP_CONFIG_FINGERPRINT_TTL"), 1.0), 60.0)
+        ),
     )
 
     config_path = env.get("PODKOP_MCP_CONFIG")

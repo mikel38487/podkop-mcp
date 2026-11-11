@@ -497,6 +497,9 @@ def test_fakeip_detection_uses_fakeip_ranges_only() -> None:
     assert domains._is_fakeip("198.18.0.7")
     assert domains._is_fakeip("198.19.1.1")
     assert domains._is_fakeip("fc00::1")
+    # Forkop master после 2.0.0: IPv6 FakeIP переехал в 2001:2::/112.
+    assert domains._is_fakeip("2001:2::7")
     # fd00::/8 — обычная ULA-сеть, не FakeIP.
     assert not domains._is_fakeip("fd00::1")
+    assert not domains._is_fakeip("2001:db8::1")
     assert not domains._is_fakeip("8.8.8.8")

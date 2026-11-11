@@ -20,7 +20,7 @@
   This is generic: a new option added by an upstream release can be read or
   written without updating the server, as long as the package is `forkop` or
   `podkop`.
-- **Sections**: list, inspect, create, update, delete, enable/disable.
+- **Sections**: list, inspect, create, update, delete, enable/disable, reorder.
 - **Domains**: list/add/remove/replace/find/suggest/check with backend-specific
   storage.
 - **Community lists**: selected and catalog; add/remove as a real UCI list.
@@ -32,9 +32,6 @@
   secret redaction.
 
 ## Known limitations
-
-- Section **reordering** is not exposed: UCI order is file order. Use
-  `podkop_config_export` and edit/import if you need to reorder.
 - **Podkop subscriptions** are handled best-effort: the server writes the
   `subscription_url` option and update flags, but Podkop versions differ in how
   they store subscription sources. The live target is Forkop.
@@ -45,12 +42,14 @@
   tools after an upgrade.
 - **Forkop 1.x** has no active per-proxy latency command; `podkop_proxies_list`
   returns the URLTest history instead. `podkop_proxy_select` needs Forkop 2.x.
-- **FakeIP ranges** are recognized as `198.18.0.0/15` and `fc00::/18`; custom
-  ranges are not read from sing-box config yet.
-- **Section reorder** and simultaneous edits by another process are not
-  transactional; the server reads the config, builds a plan and applies it
-  immediately. Avoid editing the router from LuCI while an `apply=true` call is
-  in flight.
+- **FakeIP ranges** are recognized as `198.18.0.0/15`, `fc00::/18` (Forkop
+  2.0.x) and `2001:2::/112` (Forkop master after 2.0.0, which moved IPv6
+  FakeIP out of `fc00::/7`); custom ranges are not read from sing-box config
+  yet.
+- **Section reorder** rewrites the config file, so it refuses to run while
+  `uci changes` is non-empty and aborts if the file changed between read and
+  write. It is still not transactional with simultaneous edits: avoid editing
+  the router from LuCI while an `apply=true` call is in flight.
 - **Podkop 0.7.24** was tested on a disposable OpenWrt container, not on the
   production router. Treat other Podkop releases as unverified until
   `podkop_doctor` and read-only tools pass.

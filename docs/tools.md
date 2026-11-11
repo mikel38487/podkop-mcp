@@ -17,6 +17,42 @@ A successful write returns:
 }
 ```
 
+## Config snapshot freshness
+
+Reads are answered from a parsed UCI snapshot, but every tool call validates the
+snapshot against the router before reusing it. The server compares a cheap
+fingerprint of `/etc/config/<package>`: `md5sum`, then POSIX `cksum`, and only as
+a last resort the file size plus mtime from `ls -l` (`stat` is missing on some
+OpenWrt images). An edit made outside the MCP server — `uci` over SSH, LuCI,
+another process — is visible on the next call; no restart and no
+`podkop_doctor` call is needed. On a cache miss the fingerprint and the UCI data
+are fetched in one SSH call.
+
+Within one tool call the fingerprint is reused for
+`PODKOP_MCP_CONFIG_FINGERPRINT_TTL` seconds (default `1`), because several
+helpers call `config()` per call; `0` re-checks on every `config()` call. A new
+tool call always validates again, so this window never hides an external edit
+between two reads.
+
+Read tools that return configuration state (`podkop_config_get`,
+`podkop_sections_list`, `podkop_section_get`, `podkop_domains_list`,
+`podkop_domains_find`, `podkop_domains_suggest`, `podkop_connections_config`)
+include:
+
+- `config_revision` — the fingerprint the response was built from (`null` when
+  it could not be read);
+- `stale` — `true` when the snapshot could not be confirmed against the router
+  file: a cached snapshot was served because a fresh read failed, or no
+  fingerprint is available at all. `warning` then names the file and the error;
+- `warning` — the reason, when there is one.
+
+A snapshot without a fingerprint is never cached, so the next call reads the
+router again; an already cached snapshot is kept while the fingerprint cannot be
+read and is served marked `stale`, so a transient SSH failure does not turn
+reads into errors. On a very first read there is no snapshot to fall back to and
+an SSH/`ubus` failure is raised as an error. `apply=true` and backup restore
+still invalidate the cache immediately.
+
 ## System and diagnostics
 
 ### `podkop_doctor(target=None)`
@@ -81,7 +117,12 @@ applied. `show_config raw` is downgraded to `masked` unless
 Full UCI config as structured JSON. Anonymous UCI sections are shown as
 `@subscription_url[0]` (the same names `uci show` uses); the raw `cfg...`
 aliases are returned in `aliases`. Secrets are masked unless
-`reveal_secrets=true`.
+`reveal_secrets=true`. The response carries `config_revision`, `stale` and,
+when relevant, `warning` (see Config snapshot freshness). Every top-level
+`section` carries `order` — its 1-based position among the top-level
+`config section` blocks, i.e. the rule order — so the rule order can be checked
+from one response (`order_source: "config_file"`,
+`evaluation: "first matching section wins"`).
 
 ### `podkop_config_export(target=None, mode="masked", reveal_secrets=False)`
 
@@ -119,13 +160,32 @@ Restore a backup, commit and reload. `backup_id` must be one returned by
 
 ### `podkop_sections_list(target=None, include_children=False, reveal_secrets=False)`
 
-Overview: name, label, action, enabled, domain count/summary, community lists,
-child item counts. `include_children=true` returns subscription/URLTest/link/
-tunnel items (URLs masked).
+Overview: name, order, label, action, enabled, domain count/summary, community
+lists, child item counts. `order` is the 1-based position of the top-level
+section among top-level `config section` blocks (the rule order); `order_source: "config_file"` and
+`evaluation: "first matching section wins"` explain how sing-box reads it.
+Includes `config_revision` and `stale`. `include_children=true` returns
+subscription/URLTest/link/tunnel items (URLs masked).
 
 ### `podkop_section_get(section, target=None, reveal_secrets=False, include_children=True)`
 
-All options and child items of one section plus normalized domains.
+All options and child items of one section plus normalized domains. `order` is
+set for top-level sections and `null` for child items. Includes
+`config_revision` and `stale`.
+
+### `podkop_section_clone(from_section, name, copy_domains=True, copy_children=True, options=None, target=None, apply=False)`
+
+Clone a routing section into `name` (the name must be free and use UCI's allowed
+`[A-Za-z0-9_]` charset — a hyphen would break UCI parsing). Section options are
+copied, domains are written in the backend storage (`destinations` on Forkop 2.x,
+`domain` on Forkop 1.x, `user_domains` on Podkop; `copy_domains=false` skips
+them) and `community_lists` is copied. With `copy_children=true` its
+`subscription_url` children (URL, `header` list and the update/agent options)
+and `urltest` children are copied too. URLTest group names are made unique
+(`<old>-<new section>`, then `<old>-2`, …) and reported in `urltest_renamed`.
+Subscription URLs and headers are copied on the router and never returned: the
+response only names what was copied (`copied` counts). The clone is appended at
+the end of the file; section ordering is not changed. Dry-run by default.
 
 ### `podkop_section_create(name, action="connection", options=None, target=None, apply=False)`
 
@@ -134,6 +194,8 @@ Forkop 2.0 accepts `action="connection"` or `"dns"`; legacy `zapret2`/`byedpi`
 actions are rejected. For `action="zapret2"` on Forkop 1.x, pass `nfqws2_opt`
 in `options`, otherwise the core will reject the generated config. A connection
 section also needs a subscription/link/interface source; the tool warns about this.
+New sections are appended to the end of `/etc/config/<pkg>`; use
+`podkop_section_reorder` to place one before an earlier section such as `main`.
 
 ### `podkop_tunnel_create(section, name, kind, label=None, options=None, target=None, apply=False)`
 
@@ -162,6 +224,32 @@ requires `allow_main=true`.
 
 Toggle `enabled` without deleting the section.
 
+### `podkop_section_reorder(name, position=None, before=None, after=None, target=None, apply=False)`
+
+Move a top-level section in `/etc/config/<pkg>`. Rule order equals the order of
+top-level `config section` blocks, and sing-box evaluates rules from top to
+bottom with **first match wins**: a section placed after `main` may never match
+if `main` covers the same domains.
+
+Pass exactly one selector: `position` (1-based final position among top-level
+sections), `before` or `after` (name of another top-level section). Both or neither is a `ConfigError`,
+as are unknown names, an out-of-range position and a section relative to
+itself. Dry-run (default) returns `old_order`, `new_order`, `changed` and
+`uci_export_order` (the order re-read from the rewritten text) and writes
+nothing; `changed=false` means the order already matches and nothing is
+written even with `apply=true`.
+
+`apply=true` creates a backup (`/etc/podkop-mcp/backups`), refuses to run while
+`uci changes <pkg>` is non-empty, rewrites the file atomically (`mktemp` next to
+the target, mode/owner copied from the original, `mv` over it), reloads the
+service and restores the backup if reload or verification fails. Only the block
+order changes: every `config` block is byte-identical afterwards, and child
+blocks (`subscription_url`, `urltest`, `link`, …) move together with their
+parent; blocks of other sections stay where they are. Anonymous display names
+such as `@subscription_url[0]` are derived from the new file order, so an
+identifier cached before the reorder can point to another block afterwards;
+the internal `cfg...` names do not change.
+
 ## Domains
 
 ### `podkop_domains_list(section="main", target=None)`
@@ -169,7 +257,7 @@ Toggle `enabled` without deleting the section.
 Normalized entries, raw stored value, storage type (`option_text`,
 `option_multiline`, `list`), invalid entries and a summary by kind. The field is
 chosen from the actual section (`destinations` wins over legacy `domain`), not
-from a cached schema.
+from a cached schema. Includes `config_revision` and `stale`.
 
 ### `podkop_domains_add(section, domains, target=None, apply=False, verify=True)`
 
@@ -194,12 +282,14 @@ Forkop 2.x comments/blank lines are preserved where possible.
 Where a domain is covered: matching section entries and kinds (`domain`, zone,
 `full:`, `keyword:`, `regex:`, IP/CIDR). Selected community lists are returned
 as `possible_lists` because their contents are not available to the server.
+Includes `config_revision` and `stale`.
 
 ### `podkop_domains_suggest(target=None, limit=20, only_direct=True)`
 
 Suggests hosts seen in live Clash connections that are not covered by any
 section. With `only_direct=true` only connections whose chain contains
-`direct` are considered. Heuristic: verify before adding.
+`direct` are considered. Heuristic: verify before adding. Includes
+`config_revision` and `stale`.
 
 ### `podkop_domain_check(domain, target=None, probe_http=True)`
 
@@ -224,13 +314,23 @@ Adds/removes names in `community_lists` as a real UCI list; no network access.
 ### `podkop_connections_config(target=None, section=None, reveal_secrets=False)`
 
 Subscriptions, URLTest groups, links and tunnels per section. URLs and proxy
-strings are masked unless `reveal_secrets=true`.
+strings are masked unless `reveal_secrets=true`. Includes `config_revision` and
+`stale`.
 
-### `podkop_subscription_add(section, url, options=None, target=None, apply=False)`
+### `podkop_subscription_add(section, url=None, copy_from=None, options=None, target=None, apply=False)`
 
-Forkop: creates a `subscription_url` child (`<section>_sub_N`) with update
-defaults; Podkop: sets inline `subscription_url` options. URL must be
-`http(s)://…` or an absolute path.
+Pass exactly one of `url` and `copy_from`; both or neither is an error. `url`
+must be `http(s)://…` or an absolute path. Forkop creates a `subscription_url`
+child (`<section>_sub_N`), Podkop sets inline `subscription_url` options.
+
+`copy_from` copies an existing subscription on the router and resolves, in
+order: a child name (`tiktok_sub_1`), `@subscription_url[N]` (0-based, the name
+`uci show` prints), a 1-based index among the target section's subscriptions, a
+`tag`, or a section name (meaning its single subscription; several is an error).
+The URL and the `header` list are copied verbatim, in order, and never returned:
+the response contains `copied_from` and `secrets_copied` (`["url", "header"]`),
+while the diff and preview show `url '***'` and `list header '***'`. The
+update/agent options are copied by default and may be overridden via `options`.
 
 ### `podkop_subscription_delete(identifier, section=None, target=None, apply=False)`
 

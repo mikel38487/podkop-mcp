@@ -20,7 +20,9 @@
 > Статус: alpha. Live read-only проверено на Forkop 1.0.5 и Forkop 2.0.0
 > (OpenWrt 25.12.6). Запись/apply проверены в одноразовых OpenWrt-контейнерах
 > с реальными Forkop 2.0.0 и Podkop 0.7.24. Профиль бэкенда перепроверяется
-> каждые `PODKOP_MCP_PROFILE_TTL` секунд (по умолчанию 30).
+> каждые `PODKOP_MCP_PROFILE_TTL` секунд (по умолчанию 30); кэш UCI-конфига
+> проверяется по отпечатку при каждом вызове инструмента, поэтому правки в
+> обход MCP видны без перезапуска.
 
 ## Зачем
 
@@ -177,7 +179,7 @@ apply=true
 |---|---|
 | Система | `podkop_doctor`, `podkop_status`, `podkop_system_info`, `podkop_health`, `podkop_logs`, `podkop_cli`, `podkop_core_features`, `podkop_import_check`, `podkop_installer_status`, `podkop_installer_log` |
 | Конфиг | `podkop_config_get`, `podkop_config_export`, `podkop_option_get/set/delete`, `podkop_backup_create/list/restore` |
-| Секции | `podkop_sections_list`, `podkop_section_get/create/update/delete/enable`, `podkop_tunnel_create`, `podkop_child_create` |
+| Секции | `podkop_sections_list`, `podkop_section_get/create/clone/update/delete/enable/reorder`, `podkop_tunnel_create`, `podkop_child_create` |
 | Домены | `podkop_domains_list/add/remove/replace/find/suggest`, `podkop_domain_check` |
 | Списки | `podkop_community_lists_get/update` |
 | Подключения | `podkop_connections_config`, `podkop_subscription_add/delete/update`, `podkop_proxies_list`, `podkop_proxy_select/test` |
@@ -210,6 +212,7 @@ apply=true
 | `PODKOP_MCP_MAX_OUTPUT_BYTES` | `200000` | Ограничение захваченного вывода команды, байты |
 | `PODKOP_MCP_LOG_LEVEL` | `INFO` | Уровень логов сервера в stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `PODKOP_MCP_PROFILE_TTL` | `30` | Секунд до перепроверки профиля бэкенда на роутере |
+| `PODKOP_MCP_CONFIG_FINGERPRINT_TTL` | `1` | Секунд, сколько живёт отпечаток файла конфига (`md5sum`) до проверки кэша при чтении; `0` — проверять при каждом чтении |
 | `PODKOP_MCP_TARGETS` | — | JSON с несколькими роутерами |
 | `PODKOP_MCP_CONFIG` | — | Путь к JSON-файлу с несколькими роутерами; приоритетнее `PODKOP_MCP_TARGETS` и переменных для одного роутера |
 | `PODKOP_MCP_TARGET_NAME` | `router` | Имя единственного роутера из `PODKOP_MCP_SSH_HOST` / `PODKOP_MCP_SSH_CONFIG_HOST`; игнорируется, если список роутеров задан JSON |

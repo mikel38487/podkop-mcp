@@ -1,0 +1,38 @@
+config settings 'settings'
+	option config_version '2.0.0'
+	option dns_type 'udp'
+	option dns_server '77.88.8.8'
+
+config section 'exclusion'
+	option enabled '1'
+	option action 'connection'
+	option destinations ''
+
+config section 'main'
+	option enabled '1'
+	option action 'connection'
+	option destinations 'example.com
+hornet.com'
+
+config subscription_url
+	option section 'main'
+	option url 'https://sub.example.com/main'
+	option subscription_update_interval '1h'
+
+config urltest
+	option section 'main'
+	option name 'main-auto'
+	option check_interval '1m'
+
+config section 'tiktok'
+	option enabled '1'
+	option action 'connection'
+	option destinations 'tiktok.com'
+
+config subscription_url
+	option section 'tiktok'
+	option url 'https://sub.example.com/tiktok'
+
+config subscription_url
+	option section 'exclusion'
+	option url 'https://sub.example.com/exclusion'

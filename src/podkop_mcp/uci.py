@@ -82,6 +82,12 @@ class UciConfig:
     package: str
     sections: dict[str, UciSection] = field(default_factory=dict)
     aliases: dict[str, str] = field(default_factory=dict)
+    # Отпечаток файла /etc/config/<package>, с которым снят этот снимок.
+    revision: str | None = None
+    # True, когда свежее чтение не удалось и отдан кэшированный снимок.
+    stale: bool = False
+    # Причина устаревания/отключённого кэша — показывается в ответах чтения.
+    warning: str | None = None
 
     def resolve_section_name(self, name: str) -> str:
         """Приводит имя секции к каноническому.
@@ -101,8 +107,28 @@ class UciConfig:
             known = ", ".join(sorted(self.sections)[:20]) or "нет"
             raise ConfigError(f"Секция {name!r} не найдена в {self.package}. Есть: {known}") from exc
 
+    def ordered_sections(self) -> list[UciSection]:
+        """Секции в порядке файла.
+
+        ``ubus call uci get`` отдаёт поле ``.index`` — позицию секции в
+        пакете, поэтому сортировка по нему восстанавливает порядок файла.
+        У ``uci export`` (резервный источник) индексов нет: стабильная
+        сортировка сохраняет порядок разбора, то есть порядок файла.
+        """
+
+        return sorted(self.sections.values(), key=lambda section: section.index)
+
     def top_sections(self) -> list[UciSection]:
-        return [section for section in self.sections.values() if section.type == "section"]
+        return [section for section in self.ordered_sections() if section.type == "section"]
+
+    def top_level_order(self) -> dict[str, int]:
+        """Позиция top-level секции в файле (1-based); sing-box идёт сверху вниз."""
+
+        order: dict[str, int] = {}
+        for section in self.ordered_sections():
+            if section.type == "section":
+                order[section.name] = len(order) + 1
+        return order
 
     def sections_of_type(self, type_name: str) -> list[UciSection]:
         return [section for section in self.sections.values() if section.type == type_name]
@@ -123,13 +149,27 @@ class UciConfig:
         return section.value(option)
 
     def to_public_dict(self) -> dict[str, Any]:
+        order = self.top_level_order()
+        sections: dict[str, dict[str, Any]] = {}
+        for name, section in self.sections.items():
+            data = section.to_dict()
+            if name in order:
+                data["order"] = order[name]
+            sections[name] = data
         result: dict[str, Any] = {
             "package": self.package,
-            "sections": {name: section.to_dict() for name, section in self.sections.items()},
+            "sections": sections,
             "count": len(self.sections),
+            # Читатель всегда должен видеть, с какого снимка отдан ответ.
+            "config_revision": self.revision,
+            "stale": self.stale,
+            "order_source": "config_file",
+            "evaluation": "first matching section wins",
         }
         if self.aliases:
             result["aliases"] = dict(self.aliases)
+        if self.warning:
+            result["warning"] = self.warning
         return result
 
 
@@ -150,22 +190,35 @@ def parse_ubus_uci(payload: dict[str, Any], package: str) -> UciConfig:
     if not isinstance(values, dict):
         raise ConfigError("ubus uci get вернул неожиданный формат")
 
-    config = UciConfig(package=package)
-    anonymous_counters: dict[str, int] = {}
-    for raw_name, raw in values.items():
+    # Сначала собираем позиции: если хотя бы у одной секции нет .index,
+    # порядок разбора используется для всех, иначе абсолютные индексы и
+    # позиции перечисления смешаются и перепутают секции.
+    prepared: list[tuple[str, dict[str, Any], str, int | None, int]] = []
+    for position, (raw_name, raw) in enumerate(values.items()):
         if not isinstance(raw, dict):
             continue
         section_type = str(raw.get(".type") or "")
         if not section_type:
             continue
+        raw_index = raw.get(".index")
+        try:
+            file_index = int(raw_index) if raw_index is not None else None
+        except (TypeError, ValueError):
+            file_index = None
+        prepared.append((str(raw_name), raw, section_type, file_index, position))
+    use_positions = any(file_index is None for _, _, _, file_index, _ in prepared)
+
+    config = UciConfig(package=package)
+    anonymous_counters: dict[str, int] = {}
+    for raw_name, raw, section_type, file_index, position in prepared:
         anonymous = bool(raw.get(".anonymous", False))
         if anonymous:
-            index = anonymous_counters.get(section_type, 0)
-            anonymous_counters[section_type] = index + 1
-            name = f"@{section_type}[{index}]"
-            config.aliases[str(raw_name)] = name
+            counter = anonymous_counters.get(section_type, 0)
+            anonymous_counters[section_type] = counter + 1
+            name = f"@{section_type}[{counter}]"
+            config.aliases[raw_name] = name
         else:
-            name = str(raw_name)
+            name = raw_name
         options = {
             key: value
             for key, value in raw.items()
@@ -175,7 +228,7 @@ def parse_ubus_uci(payload: dict[str, Any], package: str) -> UciConfig:
             name=name,
             type=section_type,
             anonymous=anonymous,
-            index=int(raw.get(".index", 0) or 0),
+            index=position if use_positions or file_index is None else file_index,
             options=options,
         )
     return config

@@ -8,8 +8,8 @@ import pytest
 from fakes import FakeRouter, FakeSession, make_forkop1_profile, make_forkop2_profile
 
 from podkop_mcp.config import Settings, TargetConfig
-from podkop_mcp.errors import ConfigError
-from podkop_mcp.router import ChangePlan, PlanBuilder, Router
+from podkop_mcp.errors import BackendError, ConfigError
+from podkop_mcp.router import ChangePlan, PlanBuilder, Router, parse_json_output
 from podkop_mcp.uci import UciConfig, UciSection
 
 
@@ -122,3 +122,35 @@ def test_changes_mask_url_values() -> None:
     builder.set_option("main", "url", "https://sub.example.com/secret-token-123")
     data = builder.build().to_dict()
     assert data["changes"][0]["after"] == "https://sub.example.com/***"
+
+
+def test_parse_json_output_redacts_raw_output_in_error() -> None:
+    """Неразобранный вывод CLI не должен эхом отдавать proxy-ссылки/токены."""
+
+    raw = "sing-box config dump: vless://uuid@example.com:443?pbk=SECRET-SENTINEL-12345"
+    with pytest.raises(BackendError) as excinfo:
+        parse_json_output(raw, source="check_sing_box")
+    message = str(excinfo.value)
+    assert "pbk=SECRET-SENTINEL-12345" not in message
+    assert "vless://uuid@" not in message
+    assert "***" in message
+
+
+def test_quick_health_does_not_expose_raw_cli_output() -> None:
+    """quick_health входит в ответ apply, поэтому сырой вывод туда не попадает."""
+
+    class StubRouter(Router):
+        def __init__(self) -> None:
+            self._profile = make_forkop1_profile()
+
+        @property
+        def profile(self):  # type: ignore[override]
+            return self._profile
+
+        def cli_json(self, *args, **kwargs):  # type: ignore[override]
+            raise BackendError("в выводе нет JSON: 'SECRET-SENTINEL-12345'")
+
+    health = Router.quick_health(StubRouter())  # type: ignore[arg-type]
+    serialized = str(health)
+    assert "SECRET-SENTINEL-12345" not in serialized
+    assert "sing_box" in health and "error" in health["sing_box"]

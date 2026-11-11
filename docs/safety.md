@@ -11,6 +11,26 @@
 Tools mask these values by default. The only exceptions are explicit
 `reveal_secrets=true` and `podkop_config_export(mode="raw")`.
 
+## Copying secrets server-side
+
+Two tools need a subscription secret twice: `podkop_subscription_add(copy_from=…)`
+and `podkop_section_clone(…)`. Both copy `url` and the `header` list on the
+router, inside the same UCI plan as every other change. The values never appear
+in the tool response, the dry-run diff, the preview `uci` commands, error
+messages, backup reason or logs — a regression test with a sentinel string
+proves it. This is deliberate: reading a subscription URL into the agent context
+or editing `/etc/config/forkop` over SSH by hand would bypass dry-run, backup and
+rollback.
+
+Masking has two levels. `mask_value` already hides `url`/`header`; the copy tools
+additionally ask the plan for full masking (`***`), so not even the subscription
+hostname is previewed.
+
+The `health` block of an `apply=true` response never contains raw CLI output:
+when a health command returns something that is not JSON (Podkop can print the
+sing-box config on errors), the response carries only the error type, and the
+raw fragment is redacted in `parse_json_output` errors.
+
 ## Threat model
 
 The MCP server runs on the administrator's machine and has SSH access with root
@@ -44,6 +64,14 @@ automatically, committed and the service is reloaded.
 
 Backups are ordinary UCI files; list them with `podkop_backup_list` and restore
 with `podkop_backup_restore`.
+
+`podkop_section_reorder` is the one write that rewrites `/etc/config/<pkg>`
+directly, because UCI has no reorder operation. It refuses to run while
+`uci changes <pkg>` is non-empty (checked again inside the write script), writes
+a `mktemp` file next to the target and renames it into place after verifying the
+file hash, preserves mode/owner, keeps only the block order changed, and
+restores the previous text if reload or verification fails. Every other write
+still goes through `PlanBuilder` and `uci commit`.
 
 ## Secrets in logs
 

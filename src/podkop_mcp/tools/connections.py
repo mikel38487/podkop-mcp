@@ -14,14 +14,26 @@ from mcp.server import MCPServer
 
 from ..clash import Clash
 from ..errors import BackendError, ConfigError, SafetyError
-from ..redaction import mask_value, redact_text
+from ..redaction import MASK, mask_value, redact_text
 from ..services import Services
 from ..uci import UciSection, parse_path
-from .common import guard, preview_or_apply, router_for
+from .common import config_snapshot, guard, preview_or_apply, router_for
 
 MAX_URL_LENGTH = 4096
 SUBSCRIPTION_POLL_INTERVAL = 2.0
 SUBSCRIPTION_CHILD_TYPE = "subscription_url"
+# Опции подписки, которые копируются на роутере вместе с url/header.
+SUBSCRIPTION_COPY_OPTIONS = (
+    "subscription_update_enabled",
+    "subscription_update_interval",
+    "auto_user_agent",
+    "auto_hwid",
+    "include_urltest_groups",
+    "download_via_proxy_enabled",
+    "show_dashboard_metadata",
+)
+# Секреты подписки: копируются на роутере, наружу — только имена.
+SUBSCRIPTION_SECRET_OPTIONS = ("url", "header")
 
 
 def _validate_subscription_url(url: str) -> str:
@@ -178,14 +190,190 @@ def _find_subscription_children(
     return []
 
 
-def _next_free_child_name(config: Any, section: str) -> str:
+def first_free_subscription_name(section: str, taken: set[str]) -> str:
     """Первое свободное имя вида {section}_sub_{n}, начиная с 1."""
 
     n = 1
-    existing = {child.name for child in config.sections_of_type(SUBSCRIPTION_CHILD_TYPE)}
-    while f"{section}_sub_{n}" in existing:
+    while f"{section}_sub_{n}" in taken:
         n += 1
     return f"{section}_sub_{n}"
+
+
+def _next_free_child_name(config: Any, section: str) -> str:
+    """Первое свободное имя подписки секции среди всех секций конфига."""
+
+    return first_free_subscription_name(section, {item.name for item in config.sections.values()})
+
+
+def copy_subscription_child(builder: Any, child: str, section: str, source: UciSection) -> list[str]:
+    """Копирует url/header/опции подписки в новую child-секцию.
+
+    Значения остаются на роутере: наружу уходят только имена скопированных
+    секретов (``url``, ``header``), поэтому функция возвращает их список.
+    """
+
+    builder.set_option(child, "section", section)
+    builder.set_option(child, "tag", child)
+    copied: list[str] = []
+    url = source.value("url")
+    if url is not None and str(url) != "":
+        builder.set_option(child, "url", str(url))
+        copied.append("url")
+    header = source.value("header")
+    if header is not None:
+        _apply_option(builder, child, "header", header)
+        copied.append("header")
+    for option in SUBSCRIPTION_COPY_OPTIONS:
+        if option in source.options:
+            _apply_option(builder, child, option, source.options[option])
+    return copied
+
+
+def _reject_url_identifier(value: str) -> None:
+    """copy_from — не URL: секрет не должен попасть даже в текст ошибки."""
+
+    if value.lower().startswith(("http://", "https://")) or value.startswith("/"):
+        raise ConfigError(
+            "copy_from принимает имя child-секции, @subscription_url[N], индекс, tag "
+            "или имя секции, но не URL: источник секрета в контекст не передаётся"
+        )
+
+
+def _resolve_subscription_source(config: Any, section: str, copy_from: str) -> UciSection:
+    """Разрешает ``copy_from`` в child-секцию ``subscription_url``.
+
+    Порядок как в issue: имя child, ``@subscription_url[N]``, 1-based индекс
+    среди подписок ``section``, tag, имя секции (её единственная подписка).
+    """
+
+    value = (copy_from or "").strip()
+    if not value:
+        raise ConfigError("copy_from пуст")
+    _reject_url_identifier(value)
+    canonical = config.resolve_section_name(value)
+    found = config.sections.get(canonical)
+    if found is not None and found.type == SUBSCRIPTION_CHILD_TYPE:
+        return found
+    if canonical.startswith("@") or value.startswith("@"):
+        raise ConfigError(
+            f"Подписка {redact_text(value)!r} не найдена: ожидается @subscription_url[N] из конфига"
+        )
+    if value.isdigit():
+        children = config.children(SUBSCRIPTION_CHILD_TYPE, section)
+        index = int(value)
+        if 1 <= index <= len(children):
+            return children[index - 1]
+        raise ConfigError(
+            f"Индекс {index} вне диапазона: у секции {section!r} подписок {len(children)}"
+        )
+    needle = value.casefold()
+    by_tag = [
+        child
+        for child in config.sections_of_type(SUBSCRIPTION_CHILD_TYPE)
+        if str(child.value("tag") or "").casefold() == needle
+    ]
+    if by_tag:
+        if len(by_tag) > 1:
+            scoped = [child for child in by_tag if str(child.value("section") or "") == section]
+            if len(scoped) == 1:
+                return scoped[0]
+            names = ", ".join(child.name for child in by_tag)
+            raise ConfigError(
+                f"tag {redact_text(value)!r} неоднозначен: подходят {names}. Укажите имя child."
+            )
+        return by_tag[0]
+    if found is not None and found.type == "section":
+        children = config.children(SUBSCRIPTION_CHILD_TYPE, found.name)
+        if not children:
+            raise ConfigError(f"У секции {found.name!r} нет подписки")
+        if len(children) > 1:
+            names = ", ".join(child.name for child in children)
+            raise ConfigError(
+                f"У секции {found.name!r} несколько подписок ({names}); "
+                "укажите имя child, @subscription_url[N] или индекс"
+            )
+        return children[0]
+    raise ConfigError(
+        f"Подписка {redact_text(value)!r} не найдена в {config.package}: нет child с таким именем, "
+        "@subscription_url[N], индексом, tag или секцией"
+    )
+
+
+def _resolve_podkop_subscription(config: Any, copy_from: str) -> UciSection:
+    """Разрешает источник для Podkop: подписка хранится inline в секции."""
+
+    value = (copy_from or "").strip()
+    if not value:
+        raise ConfigError("copy_from пуст")
+    _reject_url_identifier(value)
+    section = config.section(value)
+    if not section.value("subscription_url"):
+        raise ConfigError(f"У секции {section.name!r} нет inline-подписки subscription_url")
+    return section
+
+
+def _reject_secret_overrides(options: dict[str, Any] | None) -> None:
+    """Не даём переопределять секреты через options при copy_from."""
+
+    for reserved in ("url", "header", "headers", "subscription_url", "section", "tag"):
+        if reserved in (options or {}):
+            raise ConfigError(
+                f"options не может переопределять {reserved!r} при copy_from: "
+                "секреты и привязка копируются на роутере"
+            )
+
+
+def _plan_subscription_copy(
+    router: Any,
+    section: str,
+    copy_from: str,
+    options: dict[str, Any] | None,
+) -> tuple[Any, str, list[str]]:
+    """План копирования подписки на роутере.
+
+    Возвращает builder, имя источника и имена скопированных секретов.
+    Значения url/header в ответ не попадают.
+    """
+
+    _reject_secret_overrides(options)
+    config = router.config()
+    profile = router.profile
+    target = config.section(section)
+    if target.type != "section":
+        raise ConfigError(f"{section!r} — не топ-уровневая секция, подписку добавить некуда")
+    builder = router.builder("subscription-copy")
+    builder.mask_fully(*SUBSCRIPTION_SECRET_OPTIONS, "subscription_url")
+    if profile.schema == "podkop":
+        source = _resolve_podkop_subscription(config, copy_from)
+        url = str(source.value("subscription_url"))
+        existing_url = target.value("subscription_url")
+        if existing_url and str(existing_url) != url:
+            builder.warnings.append(
+                f"У секции {section!r} уже есть subscription_url — он будет ПЕРЕЗАПИСАН "
+                f"(старое значение: {MASK})."
+            )
+        builder.set_option(section, "subscription_url", url)
+        copied = ["url"]
+        header = source.value("header")
+        if header is not None:
+            _apply_option(builder, section, "header", header)
+            copied.append("header")
+        for option in SUBSCRIPTION_COPY_OPTIONS:
+            if option in source.options:
+                _apply_option(builder, section, option, source.options[option])
+        for key, value in (options or {}).items():
+            _apply_option(builder, section, key, value)
+        return builder, source.name, copied
+
+    source = _resolve_subscription_source(config, section, copy_from)
+    if source.value("url") in (None, ""):
+        raise ConfigError(f"У подписки {source.name!r} нет url — копировать нечего")
+    child_name = _next_free_child_name(config, section)
+    builder.create_section(child_name, SUBSCRIPTION_CHILD_TYPE)
+    copied = copy_subscription_child(builder, child_name, section, source)
+    for key, value in (options or {}).items():
+        _apply_option(builder, child_name, key, value)
+    return builder, source.name, copied
 
 
 def _plan_subscription_add(
@@ -208,7 +396,7 @@ def _plan_subscription_add(
             # чтобы apply=true не привёл к молчаливой потере подписки.
             builder.warnings.append(
                 f"У секции {section!r} уже есть subscription_url — он будет ПЕРЕЗАПИСАН "
-                f"(старое значение: {mask_value('subscription_url', existing_url)})."
+                f"(старое значение: {MASK})."
             )
         builder.set_option(section, "subscription_url", url)
         builder.set_option(section, "subscription_update_enabled", "1")
@@ -293,31 +481,57 @@ def register(mcp: MCPServer, services: Services) -> None:
         """
 
         router = router_for(services, target)
+        config = router.config()
         sections, counts = _collect_sections(router, reveal=reveal_secrets)
         if section:
             sections = [item for item in sections if item["name"] == section]
             if not sections:
                 raise ConfigError(f"Секция {section!r} не найдена")
-        return {"target": router.name, "sections": sections, "counts": counts}
+        return {
+            "target": router.name,
+            "sections": sections,
+            "counts": counts,
+            **config_snapshot(config),
+        }
 
     @mcp.tool()
     @guard
     def podkop_subscription_add(
         section: str,
-        url: str,
+        url: str | None = None,
+        copy_from: str | None = None,
         options: dict[str, Any] | None = None,
         target: str | None = None,
         apply: bool = False,
     ) -> dict[str, Any]:
-        """Add a subscription to a section. Dry-run by default; apply=true writes.
+        """Add a subscription to a section, by URL or by copying an existing one.
 
-        Accepts http(s):// URLs or local absolute paths (max 4096 chars).
-        Forkop creates a child section {section}_sub_N with sensible defaults;
-        Podkop writes subscription_url inline into the section.
+        Exactly one of ``url`` and ``copy_from`` is required. ``url`` accepts
+        http(s):// URLs or local absolute paths (max 4096 chars). ``copy_from``
+        resolves a child name, ``@subscription_url[N]``, a 1-based index among
+        the section's subscriptions, a tag, or a section name. The copy happens
+        on the router: the URL and the ``header`` list are copied verbatim but
+        never returned — the response only names them. Forkop creates a child
+        section ``{section}_sub_N``; Podkop copies inline ``subscription_url``
+        options. Dry-run by default.
         """
 
         router = router_for(services, target)
-        normalized = _validate_subscription_url(url)
+        has_url = bool((url or "").strip())
+        has_copy = bool((copy_from or "").strip())
+        if has_url == has_copy:
+            raise ConfigError(
+                "Нужно ровно одно из url / copy_from: оба или ни одного недопустимы"
+            )
+        if has_copy:
+            builder, source_name, secrets = _plan_subscription_copy(
+                router, section, str(copy_from), options
+            )
+            result = preview_or_apply(router, builder.build(), apply)
+            result["copied_from"] = source_name
+            result["secrets_copied"] = secrets
+            return result
+        normalized = _validate_subscription_url(str(url))
         builder = _plan_subscription_add(router, section, normalized, options)
         return preview_or_apply(router, builder.build(), apply)
 

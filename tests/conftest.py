@@ -126,6 +126,13 @@ def forkop2_default_text(read_fixture) -> str:
     return read_fixture("forkop2-default.uci")
 
 
+@pytest.fixture(scope="session")
+def forkop2_sections_text(read_fixture) -> str:
+    """Forkop 2.x с тремя top-level секциями и дочерними блоками (для reorder)."""
+
+    return read_fixture("forkop2-sections.uci")
+
+
 @pytest.fixture
 def podkop_config(podkop_default_text: str) -> UciConfig:
     """Разобранный upstream-конфиг Podkop."""

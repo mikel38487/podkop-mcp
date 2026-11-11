@@ -4,6 +4,52 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-11
+
+### Added
+
+- Кэш конфига валидируется дешёвым отпечатком `/etc/config/<package>`
+  (`md5sum`, затем POSIX `cksum`, в крайнем случае размер и mtime): при промахе
+  кэша отпечаток и данные UCI читаются одним SSH-вызовом. Внутри одного вызова
+  инструмента отпечаток переиспользуется
+  `PODKOP_MCP_CONFIG_FINGERPRINT_TTL` секунд (по умолчанию 1), каждый новый
+  вызов проверяет его заново.
+- `config_revision`, `stale` и `warning` в ответах `podkop_config_get`,
+  `podkop_sections_list`, `podkop_section_get`, `podkop_domains_list`,
+  `podkop_domains_find`, `podkop_domains_suggest`, `podkop_connections_config`.
+- `docs/troubleshooting.md`: раздел «чтения показывают старый снимок».
+- `podkop_section_reorder`: явная перестановка top-level секций в
+  `/etc/config/<pkg>` (`position`/`before`/`after`, dry-run, бэкап, атомарная
+  перезапись и откат при неудачном reload). sing-box матчит правила по первому
+  совпадению, поэтому порядок секций определяет, какая из них сработает.
+- Порядок правил в ответах: `order` у top-level секций в
+  `podkop_sections_list`, `podkop_section_get` и `podkop_config_get`, а также
+  `order_source: "config_file"` и `evaluation: "first matching section wins"`.
+- `podkop_subscription_add(copy_from=…)` копирует существующую подписку на
+  роутере: URL и список `header` переносятся дословно и по порядку, но не
+  возвращаются в ответе, diff или preview. `copy_from` разрешается по имени
+  child-секции, `@subscription_url[N]`, индексу, tag или имени секции.
+- `podkop_section_clone(…)` клонирует секцию с опциями, доменами в формате
+  бэкенда, `community_lists`, подписками и `urltest`; имена групп URLTest
+  делаются уникальными и перечисляются в ответе.
+- `PlanBuilder.mask_fully(…)` — полное маскирование выбранных опций в diff и
+  preview; используется серверным копированием секретов.
+
+### Fixed
+
+- Read-инструменты больше не отдают молча устаревший снимок конфига после
+  правки в обход MCP (`uci` по SSH, LuCI, другой процесс): изменившийся
+  отпечаток файла вызывает перечитывание. `config_version` — версия
+  бэкенда/схемы, поэтому TTL-ревалидация профиля такие правки не замечала.
+- Если отпечаток снять или конфиг перечитать не удалось, ответ помечается
+  `stale: true` с `warning`, где указаны файл и ошибка; при недоступном
+  отпечатке кэш отключается. Молчаливый старый снимок и исключение больше не
+  используются.
+- `podkop_domain_check` распознаёт IPv6 FakeIP из `2001:2::/112`: Forkop master
+  после 2.0.0 вынес FakeIP из `fc00::/7`, потому что Chromium считает эту сеть
+  локальной и не пускает на неё страницу. Прежние `198.18.0.0/15` и `fc00::/18`
+  по-прежнему распознаются.
+
 ## [0.2.2] - 2026-11-01
 
 ### Fixed
