@@ -29,3 +29,5 @@ tests/docker/rootfs.tar
 
 # Research snapshots copied from upstream (not redistributed)
 research/
+
+PR_DESCRIPTION.md

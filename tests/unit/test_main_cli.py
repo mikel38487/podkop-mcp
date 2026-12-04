@@ -73,3 +73,36 @@ def test_config_error_exits_two_with_same_message(monkeypatch, capsys) -> None:
 
     assert excinfo.value.code == 2
     assert capsys.readouterr().err == "podkop-mcp: нет хоста\n"
+
+
+def test_signal_handler_logs_and_exits_zero(monkeypatch, caplog) -> None:
+    """Signal handler логирует сигнал и вызывает sys.exit(0) для graceful shutdown."""
+    import logging
+    import signal
+
+    caplog.set_level(logging.INFO)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli._signal_handler(signal.SIGTERM, None)
+
+    assert excinfo.value.code == 0
+    assert any("graceful shutdown" in record.message.lower() for record in caplog.records)
+    assert any("SIGTERM" in record.message for record in caplog.records)
+
+
+def test_watch_stdin_closure_exits_on_eof(monkeypatch, caplog) -> None:
+    """stdin closure watcher вызывает sys.exit(0) при EOF."""
+    import io
+    import logging
+
+    caplog.set_level(logging.INFO)
+    
+    # Мок stdin с немедленным EOF
+    fake_stdin = io.StringIO("")
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli._watch_stdin_closure()
+
+    assert excinfo.value.code == 0
+    assert any("stdin closed" in record.message.lower() for record in caplog.records)
