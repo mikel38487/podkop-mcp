@@ -172,6 +172,11 @@ async def run_smoke(timeout: float, verbose: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # GitHub Windows runners иначе используют cp1252 и падают на русских сообщениях.
+    if hasattr(sys.stdout, "reconfigure") and hasattr(sys.stderr, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(description="MCP stdio smoke test для podkop-mcp")
     parser.add_argument("--timeout", type=float, default=20.0, help="таймаут вызова инструмента, с (по умолчанию 20)")
     parser.add_argument("--verbose", action="store_true", help="печатать все имена инструментов и полный ответ")
